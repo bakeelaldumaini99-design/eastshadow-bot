@@ -8,7 +8,7 @@ from urllib.parse import quote
 
 from dotenv import load_dotenv
 from telegram import InlineKeyboardButton as B, InlineKeyboardMarkup, Update
-from telegram.error import TelegramError
+from telegram.error import BadRequest, TelegramError
 from telegram.ext import Application, CallbackQueryHandler, ChatMemberHandler, CommandHandler, filters
 
 from db import DB
@@ -41,6 +41,52 @@ def board(rows):
 
 async def reply(update, text, markup=MENU):
     await update.effective_chat.send_message(text, parse_mode="HTML", reply_markup=markup)
+
+
+def inside(m):
+    return m.status in ("member", "administrator", "creator") or (m.status == "restricted" and m.is_member)
+
+
+async def is_member(bot, uid):
+    try:
+        return inside(await bot.get_chat_member(chat_id(), uid))
+    except BadRequest as e:
+        if "user not found" in str(e).lower() or "participant_id_invalid" in str(e).lower():
+            return False
+        raise
+
+
+async def join_url(ctx):
+    """رابط الانضمام: العام إن وُجد، وإلا رابط دعوة ينشئه البوت."""
+    if "join_url" not in ctx.bot_data:
+        c = await ctx.bot.get_chat(chat_id())
+        ctx.bot_data["join_url"] = (f"https://t.me/{c.username}" if c.username else
+                                    (await ctx.bot.create_chat_invite_link(chat_id(), name="join")).invite_link)
+    return ctx.bot_data["join_url"]
+
+
+def members_only(fn):
+    """الاشتراك الإجباري: لا ينفذ الأمر إلا لمن انضم."""
+    async def run(update, ctx):
+        q = update.callback_query
+        try:
+            ok = await is_member(ctx.bot, update.effective_user.id)
+            url = None if ok else await join_url(ctx)
+        except TelegramError:
+            logging.exception("membership check")
+            if q:
+                await q.answer()
+            return await reply(update, "تعذر التحقق من الاشتراك. على المشرف التأكد أن البوت مشرف في القناة.", None)
+        if ok:
+            return await fn(update, ctx)
+        if q and q.data == "check":
+            return await q.answer("لم تنضم بعد! انضم أولًا ثم اضغط تحقق.", show_alert=True)
+        if q:
+            await q.answer()
+        await reply(update, "🔒 <b>الاشتراك إجباري</b>\nانضم أولًا، ثم اضغط «تحققت من الانضمام» لتأخذ رابطك وتشارك.",
+                    InlineKeyboardMarkup([[B("📢 انضم الآن", url=url)],
+                                          [B("✅ تحققت من الانضمام", callback_data="check")]]))
+    return run
 
 
 async def start(update, ctx):
@@ -83,7 +129,7 @@ async def top(update, ctx):
 
 async def button(update, ctx):
     await update.callback_query.answer()
-    await {"link": link, "me": me, "top": top}[update.callback_query.data](update, ctx)
+    await {"link": link, "me": me, "top": top, "check": start}[update.callback_query.data](update, ctx)
 
 
 async def my_id(update, ctx):
@@ -180,10 +226,6 @@ async def admin_button(update, ctx):
         await reply(update, p, None)
 
 
-def inside(m):
-    return m.status in ("member", "administrator", "creator") or (m.status == "restricted" and m.is_member)
-
-
 async def member_changed(update, ctx):
     cm, target = update.chat_member, chat_id()
     if target != cm.chat.id and str(target).lower() != f"@{cm.chat.username}".lower():
@@ -208,10 +250,11 @@ def build(token, db):
     app = Application.builder().token(token).build()
     app.bot_data["db"] = db
     private = filters.ChatType.PRIVATE
-    for name, fn in {"start": start, "link": link, "me": me, "top": top, "id": my_id,
+    for name, fn in {"start": members_only(start), "link": members_only(link), "me": members_only(me),
+                     "top": members_only(top), "id": my_id,
                      "stats": stats, "newcontest": new_contest, "endcontest": end_contest}.items():
         app.add_handler(CommandHandler(name, fn, private))
-    app.add_handler(CallbackQueryHandler(button, "^(link|me|top)$"))
+    app.add_handler(CallbackQueryHandler(members_only(button), "^(link|me|top|check)$"))
     app.add_handler(CallbackQueryHandler(admin_button, r"^(who:\d+|csv)$"))
     app.add_handler(ChatMemberHandler(member_changed, ChatMemberHandler.CHAT_MEMBER))
     return app
