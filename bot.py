@@ -1,7 +1,10 @@
 """ظل الشرق — بوت مسابقة دعوات: يراقب المنضمين، يحصي النقاط، ويعلن الفائزين."""
+import csv
+import io
 import logging
 import os
 from html import escape
+from urllib.parse import quote
 
 from dotenv import load_dotenv
 from telegram import InlineKeyboardButton as B, InlineKeyboardMarkup, Update
@@ -36,13 +39,16 @@ def board(rows):
         for i, (_, name, p) in enumerate(rows))
 
 
-async def reply(update, text):
-    await update.effective_chat.send_message(text, parse_mode="HTML", reply_markup=MENU)
+async def reply(update, text, markup=MENU):
+    await update.effective_chat.send_message(text, parse_mode="HTML", reply_markup=markup)
 
 
 async def start(update, ctx):
     await reply(update, "🌑 <b>ظلّ الشرق</b>\nأراقب المنضمين، وأحصي النقاط، وأعلن الفائزين.\n\n"
                         "خذ رابطك الخاص وانشره: كل من ينضم منه يمنحك نقطة، ومن يغادر تُخصم نقطته.")
+    con = ctx.bot_data["db"].contest()
+    if con and con[2]:
+        await link(update, ctx)
 
 
 async def link(update, ctx):
@@ -58,7 +64,9 @@ async def link(update, ctx):
             logging.exception("create_chat_invite_link")
             return await reply(update, "تعذر إنشاء الرابط. على المشرف التأكد أن البوت مشرف وله صلاحية دعوة المستخدمين.")
     db.save_link(u.id, u.full_name, url)
-    await reply(update, f"🔗 رابطك الخاص:\n{url}")
+    share = f"https://t.me/share/url?url={quote(url, safe='')}&text={quote('انضم معنا من رابطي 🌑')}"
+    await reply(update, f"🏁 أنت مشارك في: <b>{escape(con[1])}</b>\n\n🔗 رابطك الخاص:\n{url}",
+                InlineKeyboardMarkup([[B("📤 شارك الرابط مع أصدقائك", url=share)], *MENU.inline_keyboard]))
 
 
 async def me(update, ctx):
@@ -115,6 +123,63 @@ async def end_contest(update, ctx):
     await reply(update, "✅ انتهت المسابقة وأُعلن الفائزون." if rows else "انتهت المسابقة دون نقاط.")
 
 
+def pack(lines, limit=3800):
+    """يقسم الأسطر على رسائل لا تتجاوز حد تيليجرام."""
+    out, cur = [], ""
+    for x in lines:
+        if cur and len(cur) + len(x) + 1 > limit:
+            out.append(cur)
+            cur = ""
+        cur += x + "\n"
+    return out + [cur] if cur else out
+
+
+async def stats(update, ctx):
+    if update.effective_user.id not in admins():
+        return
+    db = ctx.bot_data["db"]
+    con, rows = db.contest(), db.stats()
+    if not rows:
+        return await reply(update, "لا يوجد مشاركون بعد.")
+    lines = [f"📊 <b>{escape(con[1])}</b>",
+             f"المشاركون: <b>{len(rows)}</b> | انضم عبرهم: <b>{sum(r[2] for r in rows)}</b>"
+             f" | غادر: <b>{sum(r[3] for r in rows)}</b>", ""]
+    for i, (_, name, active, gone) in enumerate(rows, 1):
+        lines.append(f"{i}. {escape(name)} — انضم عبره <b>{active}</b>" + (f" (غادر {gone})" if gone else ""))
+    # زر لكل من له مدعوون لعرض أسمائهم
+    keys = [[B(f"👥 {name[:30]} ({a + g})", callback_data=f"who:{uid}")] for uid, name, a, g in rows if a + g][:20]
+    keys.append([B("📄 تنزيل الكل CSV", callback_data="csv")])
+    parts = pack(lines)
+    for p in parts[:-1]:
+        await reply(update, p, None)
+    await reply(update, parts[-1], InlineKeyboardMarkup(keys))
+
+
+async def admin_button(update, ctx):
+    q = update.callback_query
+    if q.from_user.id not in admins():
+        return await q.answer("للمشرف فقط")
+    await q.answer()
+    db = ctx.bot_data["db"]
+    if q.data == "csv":
+        f = io.StringIO()
+        w = csv.writer(f)
+        w.writerow(["الداعي", "المنضم", "المعرف", "وقت الانضمام (UTC)", "الحالة"])
+        for a, b, user, at, active in db.invited():
+            # الفاصلة العليا تمنع Excel من تنفيذ الأسماء كمعادلات
+            a, b = ("'" + x if x[:1] in ("=", "+", "-", "@") else x for x in (a, b or ""))
+            w.writerow([a, b, user or "", at, "باقٍ" if active else "غادر"])
+        return await update.effective_chat.send_document(f.getvalue().encode("utf-8-sig"), filename="stats.csv")
+    rows = db.invited(int(q.data[4:]))
+    if not rows:
+        return await reply(update, "لا يوجد منضمون.", None)
+    lines = [f"👥 انضموا عبر <b>{escape(rows[0][0])}</b>:", ""]
+    for i, (_, name, user, _, active) in enumerate(rows, 1):
+        lines.append(f"{i}. {'✅' if active else '❌'} {escape(name or 'بدون اسم')}" + (f" @{user}" if user else ""))
+    for p in pack(lines):
+        await reply(update, p, None)
+
+
 def inside(m):
     return m.status in ("member", "administrator", "creator") or (m.status == "restricted" and m.is_member)
 
@@ -130,7 +195,8 @@ async def member_changed(update, ctx):
     db = ctx.bot_data["db"]
     if not after:
         return db.left(u.id)
-    inviter = db.joined(u.id, cm.invite_link.invite_link if cm.invite_link else None)
+    inviter = db.joined(u.id, cm.invite_link.invite_link if cm.invite_link else None,
+                        u.full_name, u.username)
     if inviter:
         try:
             await ctx.bot.send_message(inviter, f"⭐ انضم عضو جديد من رابطك. نقاطك الآن: {db.points(inviter)}")
@@ -143,9 +209,10 @@ def build(token, db):
     app.bot_data["db"] = db
     private = filters.ChatType.PRIVATE
     for name, fn in {"start": start, "link": link, "me": me, "top": top, "id": my_id,
-                     "newcontest": new_contest, "endcontest": end_contest}.items():
+                     "stats": stats, "newcontest": new_contest, "endcontest": end_contest}.items():
         app.add_handler(CommandHandler(name, fn, private))
     app.add_handler(CallbackQueryHandler(button, "^(link|me|top)$"))
+    app.add_handler(CallbackQueryHandler(admin_button, r"^(who:\d+|csv)$"))
     app.add_handler(ChatMemberHandler(member_changed, ChatMemberHandler.CHAT_MEMBER))
     return app
 

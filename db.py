@@ -10,7 +10,13 @@ class DB:
         CREATE TABLE IF NOT EXISTS joins(seq INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER UNIQUE,
             inviter INTEGER, contest INTEGER, active INTEGER);
         CREATE TABLE IF NOT EXISTS contests(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, open INTEGER);
+        CREATE TABLE IF NOT EXISTS participants(contest INTEGER, user_id INTEGER, PRIMARY KEY(contest, user_id));
         """)
+        # ترقية قواعد البيانات القديمة
+        have = {r[1] for r in self.c.execute("PRAGMA table_info(joins)")}
+        for col in ("name", "username", "joined_at"):
+            if col not in have:
+                self._run(f"ALTER TABLE joins ADD COLUMN {col} TEXT")
 
     def _one(self, sql, *a):
         return self.c.execute(sql, a).fetchone()
@@ -37,9 +43,10 @@ class DB:
 
     def save_link(self, uid, name, link):
         self._run("INSERT OR REPLACE INTO links VALUES(?,?,?)", uid, name, link)
+        self._run("INSERT OR IGNORE INTO participants VALUES(?,?)", self.contest()[0], uid)
 
     # الانضمام والمغادرة
-    def joined(self, uid, link):
+    def joined(self, uid, link, name="", username=None):
         """يسجل المنضم ويعيد رقم الداعي إذا احتُسبت نقطة جديدة."""
         con = self.contest()
         cid = con[0] if con and con[2] else None
@@ -49,7 +56,8 @@ class DB:
             return None
         r = self._one("SELECT user_id FROM links WHERE link=?", link) if link else None
         inviter = r[0] if r and cid and r[0] != uid else None
-        self._run("INSERT INTO joins(user_id, inviter, contest, active) VALUES(?,?,?,1)", uid, inviter, cid)
+        self._run("INSERT INTO joins(user_id, inviter, contest, active, name, username, joined_at) "
+                  "VALUES(?,?,?,1,?,?,datetime('now'))", uid, inviter, cid, name, username)
         return inviter
 
     def left(self, uid):
@@ -75,3 +83,25 @@ class DB:
             "SELECT j.inviter, l.name, COUNT(*) p FROM joins j JOIN links l ON l.user_id=j.inviter "
             "WHERE j.contest=? AND j.active=1 GROUP BY j.inviter ORDER BY p DESC, MAX(j.seq) LIMIT ?",
             (con[0], n)).fetchall()
+
+    # الإحصائيات
+    def stats(self):
+        """كل المشاركين في آخر مسابقة: [(user_id, name, الباقون, المغادرون)]."""
+        con = self.contest()
+        if not con:
+            return []
+        return self.c.execute(
+            "SELECT p.user_id, l.name, COALESCE(SUM(j.active=1),0) a, COALESCE(SUM(j.active=0),0) "
+            "FROM participants p JOIN links l ON l.user_id=p.user_id "
+            "LEFT JOIN joins j ON j.inviter=p.user_id AND j.contest=p.contest "
+            "WHERE p.contest=? GROUP BY p.user_id ORDER BY a DESC, MAX(j.seq)", (con[0],)).fetchall()
+
+    def invited(self, uid=None):
+        """من انضموا عبر مشارك (أو عبر الجميع): [(الداعي, الاسم, المعرف, الوقت, باقٍ)]."""
+        con = self.contest()
+        if not con:
+            return []
+        return self.c.execute(
+            "SELECT l.name, j.name, j.username, j.joined_at, j.active FROM joins j "
+            "JOIN links l ON l.user_id=j.inviter WHERE j.contest=? AND (? IS NULL OR j.inviter=?) "
+            "ORDER BY j.inviter, j.seq", (con[0], uid, uid)).fetchall()
